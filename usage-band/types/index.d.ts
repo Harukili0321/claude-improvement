@@ -21,7 +21,7 @@ declare module 'claude-code' {
       speed: number | null
       minute: number
       dayTotal: number | null
-      weekTotal: number | null
+      cycleTotal: number | null
     }
   }
 }
