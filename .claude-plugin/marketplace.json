@@ -5,7 +5,7 @@
     {
       "name": "usage-band",
       "source": "./usage-band",
-      "description": "A usage band above the prompt: 5h/7d limits, tokens, speed, cache, clock, cost and context"
+      "description": "A usage band above the prompt: 5h/7d limits (7d/Fable on a plan with no 5h window), tokens, speed, cache, context, estimated cost and clock"
     },
     {
       "name": "codex-jobs",
