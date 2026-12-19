@@ -1,6 +1,6 @@
 {
   "name": "usage-band",
-  "version": "0.2.0",
-  "description": "A usage band above the prompt: 5h/7d limits (7d/Fable on a plan with no 5h window), tokens, speed, cache, context, estimated cost and clock",
+  "version": "0.3.0",
+  "description": "A usage band above the prompt: 5h/7d limits (7d/Fable on a plan with no 5h window), tokens, speed, cache, context, estimated spend in the 5h and 7d windows and clock",
   "types": "./types/index.d.ts"
 }
