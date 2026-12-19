@@ -41,7 +41,7 @@ Claude 在会话里通过 Bash 调用 [Codex CLI](https://github.com/openai/code
 在 Claude Code 终端会话里输入：
 
 ```
-/plugin marketplace add BlackSlience-Reaper/claude-improvement
+/plugin marketplace add Harukili0321/claude-improvement
 /plugin install usage-band@claude-improvement
 /plugin install codex-jobs@claude-improvement
 ```
