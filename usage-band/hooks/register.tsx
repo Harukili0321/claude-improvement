@@ -27,24 +27,36 @@ const fable = atom({ plugin: 'usage-band', key: 'fable' } as const, null, {
   shape: 'fable-2',
 })
 const totals = atom({ plugin: 'usage-band', key: 'totals' } as const, null, {
-  shape: 'totals-1',
+  shape: 'totals-2',
 })
 const minute = atom({ plugin: 'usage-band', key: 'minute' } as const, 0)
 
 const BLUE = '#3b82f6'
 const AMBER = '#f59e0b'
 const RED = '#ef4444'
-// `spend` holds what every session spent on each local day of this
-// Monday-to-Sunday week, as `{ <day>: usd }`. It is written under its version,
-// so sessions adding at once each land.
-const SPEND_KEY = 'spend'
+// `window-spend` holds what every session spent in the current 5h and 7d
+// windows, a bucket each (WindowSpend). It is written under its version, so
+// sessions adding at once each land.
+const SPEND_KEY = 'window-spend'
+// The windows spend is counted in, and how long each lasts.
+const WINDOW_KINDS = ['five_hour', 'seven_day'] as const
+const HOUR_MS = 3_600_000
+const WINDOW_SPAN_MS: Record<WindowKind, number> = {
+  five_hour: 5 * HOUR_MS,
+  seven_day: 7 * 24 * HOUR_MS,
+}
+// A window's start is its reset less its span, which the reset's rounding can
+// put up to this much after the spend that opened it.
+const WINDOW_START_SLACK_MS = HOUR_MS
 // How many times a write that lost to another session's is made again.
 const WRITE_TRIES = 5
 // `limits` holds the account's windows as the session answered last read them,
 // for the sessions that are idle to show.
 const LIMITS_KEY = 'limits'
-// Earlier versions' keys: `spend:<day>` held one day's total each, and `cost:`
-// keys counted a session's whole cost on one day.
+// Earlier versions' keys, which counted by calendar day and say nothing of
+// the windows: `spend` held each day of a Monday-to-Sunday week, `spend:<day>`
+// one day's total each, and `cost:` keys a session's whole cost on one day.
+const OLD_LEDGER_KEY = 'spend'
 const OLD_SPEND_PREFIX = 'spend:'
 const OLD_COST_PREFIX = 'cost:'
 // A surface that is no terminal reports the band's width in cells of its code
@@ -90,7 +102,16 @@ type Part =
 
 type Chip = { id: ChipId; parts: Part[] }
 
-type Ledger = Record<string, number>
+type WindowKind = (typeof WINDOW_KINDS)[number]
+
+// What every session spent in one window. `resetsAt` is the window's reset as
+// the last reading gave it; absent where the spend came after the previous
+// window had reset and no response has yet told the new one's, so the bucket
+// counts from `since`, when its first dollar was added.
+type Bucket = { resetsAt?: string; since: number; usd: number }
+
+// What `SPEND_KEY` holds: a bucket for each window spend has been counted in.
+type WindowSpend = Partial<Record<WindowKind, Bucket>>
 
 // What `LIMITS_KEY` holds: each reading with when it was made.
 type Shared = {
@@ -145,28 +166,12 @@ type View = {
   tps: number | null
   cachePct: number | null
   now: number
-  today: number | null
-  week: number | null
+  spentFiveHour: number | null
+  spentSevenDay: number | null
   ctx: number | null
 }
 
 const pad = (n: number) => String(n).padStart(2, '0')
-
-const dayKey = (ms: number) => {
-  const d = new Date(ms)
-
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`
-}
-
-// The day keys of `ms`'s week so far, today's first, back to Monday's.
-const weekDays = (ms: number) => {
-  const d = new Date(ms)
-  const sinceMonday = (d.getDay() + 6) % 7
-
-  return Array.from({ length: sinceMonday + 1 }, (_, i) =>
-    dayKey(new Date(d.getFullYear(), d.getMonth(), d.getDate() - i).getTime()),
-  )
-}
 
 const clockText = (ms: number) => {
   const d = new Date(ms)
@@ -350,13 +355,18 @@ const buildGroups = (v: View, fit: Fit): Chip[][] => {
           { kind: 'value', text: v.ctx === null ? '—' : fmtPct(v.ctx) },
         ],
       },
-      // The dollars are the engine's estimate at list price, not a bill: `~`.
+      // What every session spent in the current 5h window, then in the
+      // current 7d one. The dollars are the engine's estimate at list price,
+      // not a bill: `~`.
       {
         id: 'cost',
         parts: [
-          { kind: 'value', text: v.today === null ? '—' : `~${fmtUsd(v.today)}` },
+          {
+            kind: 'value',
+            text: v.spentFiveHour === null ? '—' : `~${fmtUsd(v.spentFiveHour)}`,
+          },
           { kind: 'label', text: '共' },
-          { kind: 'value', text: v.week === null ? '—' : fmtUsd(v.week) },
+          { kind: 'value', text: v.spentSevenDay === null ? '—' : fmtUsd(v.spentSevenDay) },
         ],
       },
       {
@@ -371,12 +381,15 @@ const buildGroups = (v: View, fit: Fit): Chip[][] => {
     .filter(g => g.length > 0)
 }
 
-const toMeasure = (s: Snapshot, limitsAt: number): Measure => ({
-  limits: s.rateLimits.map(l => ({
+const toLimits = (rateLimits: SessionRateLimit[]): Limit[] =>
+  rateLimits.map(l => ({
     kind: l.kind,
     percent: l.percentUsed,
     resetsAt: l.resetsAt,
-  })),
+  }))
+
+const toMeasure = (s: Snapshot, limitsAt: number): Measure => ({
+  limits: toLimits(s.rateLimits),
   limitsAt,
   contextPercent: s.context.percent ?? null,
 })
@@ -398,22 +411,87 @@ const liveLimit = (l: Limit | undefined, now: number): Limit | undefined => {
   return { kind: l.kind, percent: 0 }
 }
 
-// What the store holds of this week's days, whatever was written there.
-const ledgerOf = (held: unknown, now: number): Ledger => {
-  const ledger: Ledger = {}
-  if (typeof held !== 'object' || held === null) return ledger
-  for (const day of weekDays(now)) {
-    const usd = (held as Record<string, unknown>)[day]
-    if (typeof usd === 'number' && Number.isFinite(usd)) ledger[day] = usd
+const bucketOf = (held: unknown): Bucket | undefined => {
+  if (typeof held !== 'object' || held === null) return undefined
+  const { resetsAt, since, usd } = held as Record<string, unknown>
+  if (typeof since !== 'number' || typeof usd !== 'number' || !Number.isFinite(usd)) {
+    return undefined
   }
 
-  return ledger
+  return { ...(typeof resetsAt === 'string' ? { resetsAt } : {}), since, usd }
 }
 
-const totalsOf = (ledger: Ledger, now: number): Totals => ({
-  day: ledger[dayKey(now)] ?? 0,
-  week: Object.values(ledger).reduce((sum, usd) => sum + usd, 0),
+// What the store holds of the windows' buckets, whatever was written there.
+const windowSpendOf = (held: unknown): WindowSpend => {
+  const spend: WindowSpend = {}
+  if (typeof held !== 'object' || held === null) return spend
+  for (const kind of WINDOW_KINDS) {
+    const bucket = bucketOf((held as Record<string, unknown>)[kind])
+    if (bucket !== undefined) spend[kind] = bucket
+  }
+
+  return spend
+}
+
+// When a bucket's window resets: as its reading said, or, where none has, at
+// the latest a span after its first dollar, which came after the window began.
+const bucketEnd = (b: Bucket, span: number) =>
+  b.resetsAt === undefined ? b.since + span : Date.parse(b.resetsAt)
+
+// Whether a dollar spent at `now`, while the reading says the window resets at
+// `resetsAt` (undefined where it says nothing current), belongs in `b`.
+const isSameWindow = (b: Bucket, resetsAt: string | undefined, span: number, now: number) => {
+  if (bucketEnd(b, span) <= now) return false
+  if (resetsAt === undefined) return true
+  const readEnd = Date.parse(resetsAt)
+  // The limits were reset early: the reading's window ends a good part of a
+  // span after the bucket's.
+  if (b.resetsAt !== undefined) return readEnd - Date.parse(b.resetsAt) < span / 2
+
+  // A bucket waiting for its reset takes the reading's where its first dollar
+  // came after that window began.
+  return b.since >= readEnd - span - WINDOW_START_SLACK_MS
+}
+
+// Adds `usd` to the bucket of the window `reading` says is current, or starts
+// that window's bucket where `b` is of one that has reset. A reading past its
+// reset says a new window has begun whose reset no response has told yet.
+const addToWindow = (
+  b: Bucket | undefined,
+  reading: Limit,
+  span: number,
+  usd: number,
+  now: number,
+): Bucket => {
+  const isLive = reading.resetsAt !== undefined && Date.parse(reading.resetsAt) > now
+  const resetsAt = isLive ? reading.resetsAt : undefined
+  if (b === undefined || !isSameWindow(b, resetsAt, span, now)) {
+    return { ...(resetsAt === undefined ? {} : { resetsAt }), since: now, usd }
+  }
+  const heldReset = resetsAt ?? b.resetsAt
+
+  return {
+    ...(heldReset === undefined ? {} : { resetsAt: heldReset }),
+    since: b.since,
+    usd: b.usd + usd,
+  }
+}
+
+// What a window's bucket shows at `now`: its spend while the window lasts,
+// and nothing once it has reset. Null where no spend was counted in it.
+const spentIn = (b: Bucket | undefined, span: number, now: number) => {
+  if (b === undefined) return null
+
+  return bucketEnd(b, span) > now ? b.usd : 0
+}
+
+const totalsOf = (spend: WindowSpend, now: number): Totals => ({
+  fiveHour: spentIn(spend.five_hour, WINDOW_SPAN_MS.five_hour, now),
+  sevenDay: spentIn(spend.seven_day, WINDOW_SPAN_MS.seven_day, now),
 })
+
+const hasWindow = (readings: Limit[]) =>
+  readings.some(l => (WINDOW_KINDS as readonly string[]).includes(l.kind))
 
 const limitOf = (held: unknown): Limit | null => {
   if (typeof held !== 'object' || held === null) return null
@@ -438,29 +516,33 @@ const sharedOf = (held: unknown): Shared | null => {
 
 async function showSpend($: EngineInterface, shown: Totals) {
   const held = await read($, totals)
-  if (held?.day === shown.day && held.week === shown.week) return
+  if (held?.fiveHour === shown.fiveHour && held.sevenDay === shown.sevenDay) return
   await update($, totals, () => shown)
 }
 
-// Shows today's and this week's spend as the store holds them, which every
-// session adds to.
+// Shows the current windows' spend as the store holds it, which every session
+// adds to; a window that has reset shows nothing spent.
 async function refreshSpend($: EngineInterface, now: number) {
-  const ledger = ledgerOf(await $.store.get(SPEND_KEY), now)
-  await showSpend($, totalsOf(ledger, now))
+  const spend = windowSpendOf(await $.store.get(SPEND_KEY))
+  await showSpend($, totalsOf(spend, now))
 }
 
-// Adds `usd` to `day`'s total and drops the days of earlier weeks, in one
-// write made only while the store still holds what was read: where another
-// session wrote in between, it reads again. Returns the ledger as written, or
-// null where no try landed.
-async function addSpend($: EngineInterface, now: number, usd: number, day = dayKey(now)) {
+// Adds `usd` to the bucket of each window `readings` has, in one write made
+// only while the store still holds what was read: where another session wrote
+// in between, it reads again. Returns the buckets as written, or null where no
+// try landed.
+async function addSpend($: EngineInterface, now: number, usd: number, readings: Limit[]) {
   try {
     for (let i = 0; i < WRITE_TRIES; i++) {
       const held = await $.store.get(SPEND_KEY, { isVersioned: true })
-      const ledger = ledgerOf(held.value, now)
-      ledger[day] = (ledger[day] ?? 0) + usd
-      const { isSet } = await $.store.set(SPEND_KEY, ledger, { ifVersion: held.version })
-      if (isSet) return ledger
+      const spend = windowSpendOf(held.value)
+      for (const kind of WINDOW_KINDS) {
+        const reading = readings.find(l => l.kind === kind)
+        if (reading === undefined) continue
+        spend[kind] = addToWindow(spend[kind], reading, WINDOW_SPAN_MS[kind], usd, now)
+      }
+      const { isSet } = await $.store.set(SPEND_KEY, spend, { ifVersion: held.version })
+      if (isSet) return spend
     }
   } catch {
     // The store's lock was not had in time: nothing was written.
@@ -469,43 +551,40 @@ async function addSpend($: EngineInterface, now: number, usd: number, day = dayK
   return null
 }
 
-// Adds what the session spent since `lastCost` to today's total, so a session
-// that runs past midnight counts on each day only what it spent that day.
-// Returns the cost now counted: `lastCost` still where the write did not
-// land, so the next call adds it.
+// Adds what the session spent since `lastCost` to the windows the readings
+// made with it say are current. Returns the cost now counted: `lastCost` still
+// where the write did not land, or where no 5h or 7d reading came with it, so
+// the next call adds it.
 async function recordCost(
   $: EngineInterface,
   cost: SessionCost | undefined,
   lastCost: number | null,
+  readings: Limit[],
   now: number,
 ) {
   if (cost === undefined) return lastCost
   if (lastCost === null || cost.usd <= lastCost) return cost.usd
-  const ledger = await addSpend($, now, cost.usd - lastCost)
-  if (ledger === null) return lastCost
-  await showSpend($, totalsOf(ledger, now))
+  if (!hasWindow(readings)) return lastCost
+  const spend = await addSpend($, now, cost.usd - lastCost, readings)
+  if (spend === null) return lastCost
+  await showSpend($, totalsOf(spend, now))
 
   return cost.usd
 }
 
-// Moves what an earlier version kept under a key a day into the one ledger.
-// A day's key is deleted under its version first, so of the sessions starting
-// at once only one adds it.
-async function migrate($: EngineInterface, now: number) {
-  const thisWeek = new Set(weekDays(now))
+// Removes what earlier versions counted by calendar day: no window can be
+// told from it, so the windows count from this version on.
+async function dropOldKeys($: EngineInterface) {
   try {
     for (const key of await $.store.keys()) {
-      if (key.startsWith(OLD_COST_PREFIX)) await $.store.delete(key)
-      if (!key.startsWith(OLD_SPEND_PREFIX)) continue
-      const day = key.slice(OLD_SPEND_PREFIX.length)
-      const held = await $.store.get(key, { isVersioned: true })
-      const { isDeleted } = await $.store.delete(key, { ifVersion: held.version })
-      if (isDeleted && typeof held.value === 'number' && thisWeek.has(day)) {
-        await addSpend($, now, held.value, day)
-      }
+      const isOld =
+        key === OLD_LEDGER_KEY ||
+        key.startsWith(OLD_SPEND_PREFIX) ||
+        key.startsWith(OLD_COST_PREFIX)
+      if (isOld) await $.store.delete(key)
     }
   } catch {
-    // What is left is moved when the next session starts.
+    // What is left is removed when the next session starts.
   }
 }
 
@@ -579,8 +658,7 @@ export const register: Register = on => {
   let lastCost: number | null = null
 
   on('session.start', async ($, e, next) => {
-    const now = await $.clock.now()
-    await migrate($, now)
+    await dropOldKeys($)
     const usage = await $.session.usage()
     lastCost = usage.cost?.usd ?? null
     // How old these windows are is not known here: a reload keeps the time
@@ -598,7 +676,7 @@ export const register: Register = on => {
     const m = toMeasure(e, now)
     await update($, measure, () => m)
     await shareLimits($, m)
-    lastCost = await recordCost($, e.cost, lastCost, now)
+    lastCost = await recordCost($, e.cost, lastCost, m.limits, now)
 
     return next(e)
   })
@@ -608,7 +686,8 @@ export const register: Register = on => {
   on('session.end', async ($, e, next) => {
     try {
       const usage = await $.session.usage()
-      lastCost = await recordCost($, usage.cost, lastCost, await $.clock.now())
+      const readings = toLimits(usage.rateLimits)
+      lastCost = await recordCost($, usage.cost, lastCost, readings, await $.clock.now())
     } catch {
       // The session ends all the same.
     }
@@ -689,8 +768,8 @@ export const register: Register = on => {
       tps: t.speed,
       cachePct: allInput > 0 ? (t.cacheRead / allInput) * 100 : null,
       now,
-      today: spent?.day ?? null,
-      week: spent?.week ?? null,
+      spentFiveHour: spent?.fiveHour ?? null,
+      spentSevenDay: spent?.sevenDay ?? null,
       ctx: m?.contextPercent ?? null,
     }
 

@@ -23,8 +23,10 @@ export type Traffic = {
 // The Fable weekly window as one response's headers carried it, and when.
 export type FableReading = { limit: Limit; at: number }
 
-// What every session spent today and this week so far, in estimated dollars.
-export type Totals = { day: number; week: number }
+// What every session spent in the current 5h window and the current 7d one,
+// in estimated dollars: 0 once a window has reset, null where no spend was
+// counted in that window.
+export type Totals = { fiveHour: number | null; sevenDay: number | null }
 
 declare module 'claude-code' {
   interface PluginState {
